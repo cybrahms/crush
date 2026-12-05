@@ -66,8 +66,7 @@ func (g *shutdownDispatchAgent) Cancel(string) {
 	g.cancelOnce.Do(func() { close(g.cancelCh) })
 }
 
-func (g *shutdownDispatchAgent) Model() Model     { return g.model }
-func (g *shutdownDispatchAgent) WaitReady() error { return nil }
+func (g *shutdownDispatchAgent) Model() Model { return g.model }
 
 func (g *shutdownDispatchAgent) hasStarted() bool {
 	select {
@@ -101,8 +100,7 @@ func (m *shutdownMainAgent) Run(_ context.Context, call SessionAgentCall) (*fant
 	return &fantasy.AgentResult{Response: fantasy.Response{Content: fantasy.ResponseContent{fantasy.TextContent{Text: "ack"}}}}, nil
 }
 
-func (m *shutdownMainAgent) Model() Model     { return m.model }
-func (m *shutdownMainAgent) WaitReady() error { return nil }
+func (m *shutdownMainAgent) Model() Model { return m.model }
 func (m *shutdownMainAgent) CancelAll() {
 	m.mu.Lock()
 	m.cancelAlls++
@@ -112,7 +110,7 @@ func (m *shutdownMainAgent) CancelAll() {
 	}
 }
 
-func (m *shutdownMainAgent) IsSessionBusy(string) bool { return false }
+func (m *shutdownMainAgent) HasPendingWork(string) bool { return false }
 
 func (m *shutdownMainAgent) runCount() int {
 	m.mu.Lock()
@@ -133,7 +131,7 @@ func newShutdownTestCoordinator(t *testing.T, main *shutdownMainAgent) (*coordin
 	t.Helper()
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	if main != nil {
 		c.agents = map[string]SessionAgent{config.AgentCoder: main}
 		c.mainAgent = main
@@ -146,9 +144,9 @@ func newShutdownTestCoordinator(t *testing.T, main *shutdownMainAgent) (*coordin
 // given fakes in order, one per dispatch.
 func setGatedBuilder(c *coordinator, agents ...*shutdownDispatchAgent) {
 	var next atomic.Int32
-	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchedAgent, error) {
+	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchAgent, error) {
 		a := agents[int(next.Add(1))-1]
-		return &dispatchedAgent{agent: a, model: a.model, providerCfg: config.ProviderConfig{ID: "test-provider"}}, nil
+		return &dispatchAgent{agent: a, model: a.model, providerCfg: config.ProviderConfig{ID: "test-provider"}}, nil
 	}
 }
 
@@ -207,9 +205,9 @@ func TestShutdownCancelAllKillsLiveDispatches(t *testing.T) {
 		require.Equal(t, "crush exited", entry.Result.KilledReason)
 	}
 
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	require.Empty(t, c.liveDispatches)
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 
 	require.Equal(t, 0, main.runCount(), "no parent delivery turn may start during shutdown")
 	require.Equal(t, 1, main.cancelAllCount(), "the main agent is canceled exactly once, as before")
@@ -243,9 +241,9 @@ func TestShutdownRootCancelFallbackEndsStubbornDispatch(t *testing.T) {
 	require.NotNil(t, entry.Result)
 	require.Equal(t, dispatch.ReasonShutdown, entry.Result.KilledReason)
 
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	require.Empty(t, c.liveDispatches)
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 }
 
 // A dispatch whose agent ignores both Cancel and its context cannot
@@ -275,8 +273,8 @@ func TestShutdownBoundExpiresStillReturns(t *testing.T) {
 	// finishes and records its (killed) terminal state.
 	close(agent.unblockCh)
 	require.Eventually(t, func() bool {
-		c.dispatchMu.Lock()
-		defer c.dispatchMu.Unlock()
+		c.liveDispatchMu.Lock()
+		defer c.liveDispatchMu.Unlock()
 		return len(c.liveDispatches) == 0
 	}, 10*time.Second, 10*time.Millisecond)
 	entry, ok := c.dispatchRegistry().Get(handle.DispatchID)
@@ -298,9 +296,9 @@ func TestShutdownCancelAllWithoutDispatches(t *testing.T) {
 	require.Less(t, time.Since(start), time.Second)
 	require.Equal(t, 1, main.cancelAllCount())
 
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	require.Empty(t, c.liveDispatches)
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 }
 
 // While the coordinator is shutting down, a dispatch result delivery
@@ -328,58 +326,32 @@ func TestDeliverDispatchResultSkippedWhileShuttingDown(t *testing.T) {
 }
 
 // CancelAll raises the shutdown flag before it cancels the main agent
-// (#372). That cancel ends the parent's runs, and each run end fires the
-// pending-result flush; a dispatch can also finish while the cancel
-// waits. Neither may start a delivery turn: the results stay pending for
-// the next start's reconcile.
+// (#372). That cancel ends the parent's runs, and a dispatch can also
+// finish while the cancel waits. Neither may start a delivery turn: the
+// terminal result is already recorded, and the durable record stays
+// undelivered for the next start's reconcile.
 func TestCancelAllRaisesShutdownBeforeCancelingAgents(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name    string
-		trigger func(c *coordinator, parentID string)
-	}{
-		{
-			name: "run end flush",
-			trigger: func(c *coordinator, parentID string) {
-				c.flushPendingResults(parentID)
-			},
-		},
-		{
-			name: "dispatch finishing",
-			trigger: func(c *coordinator, parentID string) {
-				c.deliverDispatchResult(context.Background(), parentID, dispatch.DispatchResult{
-					DispatchID: "d-late",
-					Status:     dispatch.StatusCompleted,
-				})
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			main := &shutdownMainAgent{model: dispatchTestModel()}
-			c, env := newShutdownTestCoordinator(t, main)
+	main := &shutdownMainAgent{model: dispatchTestModel()}
+	c, env := newShutdownTestCoordinator(t, main)
 
-			parent, err := env.sessions.Create(t.Context(), "parent")
-			require.NoError(t, err)
-			c.dispatchMu.Lock()
-			c.pendingResults = map[string][]dispatch.DispatchResult{
-				parent.ID: {{DispatchID: "d-pending", Status: dispatch.StatusCompleted}},
-			}
-			c.dispatchMu.Unlock()
+	parent, err := env.sessions.Create(t.Context(), "parent")
+	require.NoError(t, err)
 
-			// Record delivery turns instead of running them, so a turn
-			// that starts is seen synchronously.
-			var spawned atomic.Int32
-			c.spawnDispatch = func(func()) { spawned.Add(1) }
-			main.onCancelAll = func() { tc.trigger(c, parent.ID) }
-
-			c.CancelAll()
-
-			require.Zero(t, spawned.Load(), "no delivery turn may start once CancelAll has begun")
-			require.Equal(t, 0, main.runCount())
-			c.dispatchMu.Lock()
-			require.NotEmpty(t, c.pendingResults[parent.ID], "undelivered results stay pending")
-			c.dispatchMu.Unlock()
+	// Record delivery turns instead of running them, so a turn that
+	// starts is seen synchronously.
+	var spawned atomic.Int32
+	c.spawnDispatch = func(func()) { spawned.Add(1) }
+	main.onCancelAll = func() {
+		c.deliverDispatchResult(context.Background(), parent.ID, dispatch.DispatchResult{
+			DispatchID: "d-late",
+			Status:     dispatch.StatusCompleted,
 		})
 	}
+
+	c.CancelAll()
+
+	require.Zero(t, spawned.Load(), "no delivery turn may start once CancelAll has begun")
+	require.Equal(t, 0, main.runCount())
+	require.True(t, c.shuttingDown.Load())
 }

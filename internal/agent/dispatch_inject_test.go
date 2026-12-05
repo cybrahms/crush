@@ -112,7 +112,7 @@ func (f *gatedDispatchAgent) Cancel(sessionID string) {
 
 // IsSessionBusy reports the session not busy, so the coordinator's
 // bounded post-cancel wait ends immediately in tests.
-func (f *gatedDispatchAgent) IsSessionBusy(sessionID string) bool { return false }
+func (f *gatedDispatchAgent) HasPendingWork(sessionID string) bool { return false }
 
 // cancels returns a copy of the session ids Cancel recorded.
 func (f *gatedDispatchAgent) cancels() []string {
@@ -122,8 +122,6 @@ func (f *gatedDispatchAgent) cancels() []string {
 }
 
 func (f *gatedDispatchAgent) Model() Model { return f.model }
-
-func (f *gatedDispatchAgent) WaitReady() error { return nil }
 
 func (f *gatedDispatchAgent) injected() []SessionAgentCall {
 	f.mu.Lock()
@@ -138,10 +136,10 @@ func newInjectionEnv(t *testing.T, agent *gatedDispatchAgent) (*coordinator, fak
 	t.Helper()
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	reapDispatchRuns(t, c, agent.release)
-	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchedAgent, error) {
-		return &dispatchedAgent{
+	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchAgent, error) {
+		return &dispatchAgent{
 			agent:       agent,
 			model:       agent.model,
 			providerCfg: config.ProviderConfig{ID: "test-provider"},
@@ -371,24 +369,24 @@ func TestDeliverAgentMessageValidationAndUnknownSession(t *testing.T) {
 	require.ErrorContains(t, err, "no running agent for session never-dispatched")
 }
 
-// The model-facing front door: the message_agent tool delivers through the
-// same queue, reports the delivery contract on success, and returns the
-// clean refusal as a tool error rather than a failed call.
-func TestMessageAgentToolDeliversAndRefuses(t *testing.T) {
+// The model-facing front door: agent_send delivers to an isolated
+// dispatch by its label, reports the delivery contract on success, and
+// returns the refusal as a tool error rather than a failed call.
+func TestAgentSendDeliversToIsolatedAndRefuses(t *testing.T) {
 	agent := newGatedDispatchAgent()
 	c, _ := newInjectionEnv(t, agent)
 	tool := c.dispatchTool()
 
-	handle := decodeDispatchHandle(t, runDispatchToolCall(t, tool, DispatchAgentParams{Prompt: "fix the bug", Branch: "main"}))
+	handle := decodeDispatchHandle(t, runDispatchToolCall(t, tool, DispatchAgentParams{Prompt: "fix the bug", Branch: "main", Handle: "tester"}))
 	agent.waitRunning(t)
-	messageTool := c.messageAgentTool()
+	messageTool := c.agentSendTool()
 
-	resp := runToolAsSession(t, messageTool, MessageAgentToolName, MessageAgentParams{
-		SessionID: handle.SessionID,
-		Message:   "please add tests",
+	resp := runToolAsSession(t, messageTool, AgentSendToolName, AgentSendParams{
+		Label:   "tester",
+		Message: "please add tests",
 	}, "dispatch-parent-session")
 	require.False(t, resp.IsError, "unexpected tool error: %s", resp.Content)
-	require.Contains(t, resp.Content, handle.SessionID)
+	require.Contains(t, resp.Content, "tester")
 	require.Contains(t, resp.Content, "next input")
 	require.Len(t, agent.injected(), 1)
 
@@ -398,93 +396,50 @@ func TestMessageAgentToolDeliversAndRefuses(t *testing.T) {
 		return ok && entry.Status == dispatch.StatusCompleted
 	}, 10*time.Second, 50*time.Millisecond)
 
-	resp = runToolAsSession(t, messageTool, MessageAgentToolName, MessageAgentParams{
-		SessionID: handle.SessionID,
-		Message:   "too late",
+	resp = runToolAsSession(t, messageTool, AgentSendToolName, AgentSendParams{
+		Label:   "tester",
+		Message: "too late",
 	}, "dispatch-parent-session")
 	require.True(t, resp.IsError)
 	require.Contains(t, resp.Content, "dispatch a new agent")
 	require.Len(t, agent.injected(), 1, "a completed dispatch must never enqueue a message")
-
-	resp = runTool(t, messageTool, MessageAgentToolName, MessageAgentParams{Message: "no session"})
-	require.True(t, resp.IsError)
-	require.Contains(t, resp.Content, "provide exactly one of handle or session_id")
 }
 
-// The model sees exactly one required field on message_agent (#400):
-// providers that enforce required must not be pushed to invent a
-// session_id when the model knows only the @handle the user typed.
-func TestMessageAgentToolSchemaRequiresOnlyMessage(t *testing.T) {
-	agent := newGatedDispatchAgent()
-	c, _ := newInjectionEnv(t, agent)
-
-	require.Equal(t, []string{"message"}, c.messageAgentTool().Info().Required)
+// agent_send requires exactly a label and a message.
+func TestAgentSendSchemaRequiresLabelAndMessage(t *testing.T) {
+	c, _ := newInjectionEnv(t, newGatedDispatchAgent())
+	require.ElementsMatch(t, []string{"label", "message"}, c.agentSendTool().Info().Required)
 }
 
-// The four input shapes of the message_agent tool (#400) against a
-// coordinator with one running fake dispatch: exactly one of handle or
-// session_id delivers, neither is a tool error naming both fields, and a
-// pair that names different agents is refused — while a matching pair
-// names the same agent and delivers once.
-func TestMessageAgentToolInputShapes(t *testing.T) {
+// agent_send addresses an isolated dispatch through its slug, so the
+// user's casing of an @handle never matters (#313), and a model switch is
+// refused: the dispatch keeps its agent definition's model.
+func TestAgentSendResolvesIsolatedLabelThroughSlug(t *testing.T) {
 	agent := newGatedDispatchAgent()
 	c, _ := newInjectionEnv(t, agent)
 	tool := c.dispatchTool()
 
-	handle := decodeDispatchHandle(t, runDispatchToolCall(t, tool, DispatchAgentParams{Prompt: "fix the bug", Branch: "main", Handle: "tester"}))
+	decodeDispatchHandle(t, runDispatchToolCall(t, tool, DispatchAgentParams{Prompt: "fix the bug", Branch: "main", Handle: "tester"}))
 	agent.waitRunning(t)
-	messageTool := c.messageAgentTool()
+	messageTool := c.agentSendTool()
 
-	cases := []struct {
-		name     string
-		params   MessageAgentParams
-		wantErr  string
-		injected int
-	}{
-		{
-			name:     "handle only delivers",
-			params:   MessageAgentParams{Handle: "tester", Message: "by handle"},
-			injected: 1,
-		},
-		{
-			name:     "session id only delivers",
-			params:   MessageAgentParams{SessionID: handle.SessionID, Message: "by session"},
-			injected: 2,
-		},
-		{
-			name:     "neither is a tool error naming both fields",
-			params:   MessageAgentParams{Message: "by nothing"},
-			wantErr:  "provide exactly one of handle or session_id",
-			injected: 2,
-		},
-		{
-			name:     "both naming different agents is a tool error",
-			params:   MessageAgentParams{Handle: "tester", SessionID: "another-session", Message: "contradictory"},
-			wantErr:  "name different agents",
-			injected: 2,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			resp := runToolAsSession(t, messageTool, MessageAgentToolName, tc.params, "dispatch-parent-session")
-			if tc.wantErr != "" {
-				require.True(t, resp.IsError)
-				require.Contains(t, resp.Content, tc.wantErr)
-			} else {
-				require.False(t, resp.IsError, "unexpected tool error: %s", resp.Content)
-			}
-			require.Len(t, agent.injected(), tc.injected)
-		})
-	}
-
-	// A matching pair names the same agent and delivers once.
-	resp := runToolAsSession(t, messageTool, MessageAgentToolName, MessageAgentParams{
-		Handle:    "tester",
-		SessionID: handle.SessionID,
-		Message:   "same agent",
+	resp := runToolAsSession(t, messageTool, AgentSendToolName, AgentSendParams{
+		Label:   "@Tester",
+		Message: "by handle",
 	}, "dispatch-parent-session")
 	require.False(t, resp.IsError, "unexpected tool error: %s", resp.Content)
-	require.Len(t, agent.injected(), 3)
+	require.Len(t, agent.injected(), 1)
+
+	resp = runToolAsSession(t, messageTool, AgentSendToolName, AgentSendParams{
+		Label:    "tester",
+		Message:  "switch models",
+		Provider: "other",
+	}, "dispatch-parent-session")
+	require.True(t, resp.IsError, "a model switch on an isolated dispatch must refuse")
+	require.Contains(t, resp.Content, "agent definition")
+	require.Len(t, agent.injected(), 1, "a refused send must not queue a message")
+
+	agent.release()
 }
 
 // refusingDispatchAgent is a fake dispatched agent that mirrors the real
@@ -601,7 +556,7 @@ func (f *refusingDispatchAgent) EnqueueWhenBusy(call SessionAgentCall) bool {
 
 // IsSessionBusy reports the run's busy state, so the coordinator's
 // post-cancel wait and the tests' busy assertions see the model.
-func (f *refusingDispatchAgent) IsSessionBusy(string) bool {
+func (f *refusingDispatchAgent) HasPendingWork(string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.busy
@@ -616,8 +571,7 @@ func (f *refusingDispatchAgent) Cancel(sessionID string) {
 	f.cancelOnce.Do(func() { close(f.cancelCh) })
 }
 
-func (f *refusingDispatchAgent) Model() Model     { return f.model }
-func (f *refusingDispatchAgent) WaitReady() error { return nil }
+func (f *refusingDispatchAgent) Model() Model { return f.model }
 
 // waitRunning blocks until the dispatched run has entered Run, which is
 // after runDispatch registered the injection target.
@@ -672,10 +626,10 @@ func newRefusingInjectionEnv(t *testing.T, agent *refusingDispatchAgent) (*coord
 	t.Helper()
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	reapDispatchRuns(t, c, agent.releaseAll)
-	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchedAgent, error) {
-		return &dispatchedAgent{
+	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchAgent, error) {
+		return &dispatchAgent{
 			agent:       agent,
 			model:       agent.model,
 			providerCfg: config.ProviderConfig{ID: "test-provider"},
@@ -711,12 +665,12 @@ func TestDeliverAgentMessageRefusalBranch(t *testing.T) {
 
 	// The model-facing front door surfaces the same refusal as a tool
 	// error, not a "delivered" success.
-	resp := runToolAsSession(t, c.messageAgentTool(), MessageAgentToolName, MessageAgentParams{
-		SessionID: handle.SessionID,
-		Message:   "steer me",
+	resp := runToolAsSession(t, c.agentSendTool(), AgentSendToolName, AgentSendParams{
+		Label:   handle.Handle,
+		Message: "steer me",
 	}, "dispatch-parent-session")
 	require.True(t, resp.IsError, "the refusal must surface as a tool error, got: %s", resp.Content)
-	require.NotContains(t, resp.Content, "Message delivered")
+	require.NotContains(t, resp.Content, "Delivered")
 	require.Empty(t, agent.injected(), "the tool's refused delivery must not queue the message")
 }
 
@@ -735,7 +689,7 @@ func TestDeliverAgentMessageStartupWindow(t *testing.T) {
 	agent.waitRunning(t)
 	// Run is entered but has not passed startGate: the injection target
 	// is registered, yet the session is not busy.
-	require.False(t, agent.IsSessionBusy(handle.SessionID), "the run is parked before it is busy")
+	require.False(t, agent.HasPendingWork(handle.SessionID), "the run is parked before it is busy")
 
 	// deliver pins the #426 invariant at every step: DeliverAgentMessage
 	// returns nil if and only if the message was queued (and exactly one
@@ -763,7 +717,7 @@ func TestDeliverAgentMessageStartupWindow(t *testing.T) {
 	// active run.
 	agent.releaseStart()
 	agent.waitBusy(t)
-	require.True(t, agent.IsSessionBusy(handle.SessionID), "the run is busy after startGate")
+	require.True(t, agent.HasPendingWork(handle.SessionID), "the run is busy after startGate")
 
 	// Now busy: accepted, queued exactly once.
 	require.NoError(t, deliver("on-time steer"))

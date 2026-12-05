@@ -153,7 +153,7 @@ func newExternalDispatchEnv(t *testing.T, defs string, ext *fakeExternalAgent) (
 func newExternalDispatchEnvUnchecked(t *testing.T, defs string, ext *fakeExternalAgent) (*coordinator, *fakeExternalHost, fakeEnv) {
 	t.Helper()
 	c, env := newDispatchToolEnv(t, &dispatchTestAgent{model: dispatchTestModel()})
-	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchedAgent, error) {
+	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchAgent, error) {
 		t.Error("an external dispatch must never build a local agent")
 		return nil, errors.New("unexpected build")
 	}
@@ -188,21 +188,23 @@ func waitExternalTerminal(t *testing.T, c *coordinator, dispatchID string) dispa
 	return entry
 }
 
-// pendingDelivery returns the terminal message waiting for the parent:
-// the test coordinators have no main agent, so the delivery stays
-// pending where the test can read it.
+// pendingDelivery returns the terminal message delivered to the parent:
+// the test coordinators have no main agent to wake, so the report is
+// recorded in the parent transcript, where the test reads it.
 func pendingDelivery(t *testing.T, c *coordinator, parentSessionID string) string {
 	t.Helper()
 	var msg string
 	require.Eventually(t, func() bool {
-		c.dispatchMu.Lock()
-		defer c.dispatchMu.Unlock()
-		pending := c.pendingResults[parentSessionID]
-		if len(pending) == 0 {
+		msgs, err := c.messages.List(context.Background(), parentSessionID)
+		if err != nil {
 			return false
 		}
-		msg = pending[len(pending)-1].TerminalMessage()
-		return true
+		for _, m := range msgs {
+			for _, report := range m.SubAgentReports() {
+				msg = report.Output
+			}
+		}
+		return msg != ""
 	}, 10*time.Second, 10*time.Millisecond)
 	return msg
 }
@@ -269,9 +271,9 @@ func TestExternalDispatchCompletesWithoutWorkspace(t *testing.T) {
 
 	// No worktree, no branch, no git provider: the none workspace.
 	require.Zero(t, dispatchBranchCount(t, env.workingDir))
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	provider := c.dispatchProvider
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	require.Nil(t, provider, "an external dispatch never provisions a worktree")
 	_, err := os.Stat(mustWorktreesDir(t, c))
 	require.True(t, os.IsNotExist(err), "no worktrees directory is created")
